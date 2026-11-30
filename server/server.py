@@ -37,7 +37,7 @@ MEZCLA = (
     "la fuente (Kick) se elige con un clic; si no, Auto Pan en modo tremolo sincronizado a 1/4 en bajo y pads.\n"
     "5) Espacio: un retorno con reverb y otro con delay si no existen; envios a pads, synths, voz y clap (nunca a kick ni "
     "bajo). Paneo: kick, bajo y voz al centro; hats y percusion +-0.2 a 0.4; capas de synth repartidas.\n"
-    "6) Comprueba: ableton_record_master, ableton_reload_set y ableton_compare_reference (o ableton_analyze_audio si no "
+    "6) Comprueba: ableton_record_master, ableton_reload_set(confirm=True) y ableton_compare_reference (o ableton_analyze_audio si no "
     "hay referencias). Corrige lo que salga en 'notas' y repite una vez.\n"
     "7) Guarda con ableton_save_project y resume en 5 lineas: que cambiaste en cada pista y que no pudiste comprobar."
 )
@@ -83,6 +83,16 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHin
 ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 
 Track = int | str
+
+
+def _sin_confirmar(accion: str, **datos: Any) -> dict:
+    return {"sin_confirmar": accion, **datos, "para_hacerlo": "repite la llamada con confirm=True"}
+
+
+async def _track_name(track: Track) -> str:
+    return next((t["name"] for t in await call_live("list_tracks") if str(t["ref"]) == str(track)), str(track))
+
+
 Source = Literal["plugins", "audio_effects", "instruments", "midi_effects", "drums", "sounds", "user_library", "packs", "all"]
 
 
@@ -139,11 +149,16 @@ async def ableton_status() -> dict:
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_locators(add: list[dict] | None = None, remove: list[float] | None = None) -> list:
+async def ableton_locators(add: list[dict] | None = None, remove: list[float] | None = None,
+                           confirm: bool = False) -> list | dict:
     """Marcadores del Arrangement. add=[{"name": "Drop 1", "bar": 49}, ...] crea o renombra (compas 1 = inicio);
-    remove=[49, ...] borra los de esos compases. Sin nada solo los lista. Marca cada seccion al producir."""
+    remove=[49, ...] borra los de esos compases. Sin nada solo los lista. Marca cada seccion al producir.
+    Borrar pide confirm=True: sin el no hace nada y devuelve lo que haria; ensenaselo al usuario."""
     if not add and not remove:
         return await call_live("locators")
+    if remove and not confirm:
+        return _sin_confirmar("borrar marcadores", marcadores=[m for m in await call_live("locators")
+                                                               if m["bar"] in [float(b) for b in remove]])
     back = (await call_live("status"))["bar"]
     for _ in range(2 * (len(add or []) + len(remove or [])) + 1):  # como mucho un ciclo de cabezal por marcador
         r = await call_live("locators", add=add, remove=remove)
@@ -203,32 +218,86 @@ async def ableton_load_device(track: Track, name: str, source: Source = "plugins
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_create_track(kind: Literal["audio", "midi"] = "audio", name: str | None = None) -> dict:
-    """Crea una pista nueva al final del proyecto."""
-    return await call_live("create_track", kind=kind, name=name)
+async def ableton_create_track(kind: Literal["audio", "midi", "return"] = "audio", name: str | None = None,
+                               index: int | None = None) -> dict:
+    """Crea una pista nueva al final, o en `index` (si cae dentro de un grupo, entra en ese grupo).
+    kind='return' crea un retorno ('rN')."""
+    return await call_live("create_track", kind=kind, name=name, index=index)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
+                                      openWorldHint=False))
+async def ableton_track_props(track: Track, name: str | None = None, color: str | None = None) -> dict:
+    """Renombra una pista o grupo y/o cambia su color (hex '#FF3300'). Live lo ajusta a su paleta."""
+    return await call_live("track_props", track=track, name=name,
+                           color=int(color.lstrip("#"), 16) if color else None)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
                                       openWorldHint=False))
-async def ableton_delete_track(track: int) -> dict:
-    """Borra una pista (se puede deshacer con Ctrl+Z en Live). Confirma con el usuario antes."""
+async def ableton_delete_track(track: int, confirm: bool = False) -> dict:
+    """Borra una pista (se puede deshacer con Ctrl+Z en Live).
+    Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
+    if not confirm:
+        return _sin_confirmar("borrar pista", track=track, name=await _track_name(track))
     return await call_live("delete_track", track=track)
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
+                                      openWorldHint=False))
+async def ableton_delete_device(track: Track, device: int, confirm: bool = False) -> dict:
+    """Quita el dispositivo `device` (indice en la cadena) de la pista. Se deshace con Ctrl+Z en Live.
+    Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
+    if not confirm:
+        t = next((t for t in await call_live("list_tracks") if str(t["ref"]) == str(track)), {})
+        devs = t.get("devices", [])
+        return _sin_confirmar("quitar dispositivo", track=t.get("name", track),
+                              device=devs[device] if 0 <= device < len(devs) else device)
+    return await call_live("delete_device", track=track, device=device)
+
+
 @mcp.tool(annotations=READ)
-async def ableton_device_params(track: Track, device: int | str, match: str | None = None) -> dict:
-    """Parametros de un dispositivo (indice o parte del nombre) con su valor visible ('250 Hz').
-    match filtra por parte del nombre del parametro (ej. 'Band 1') para no listar cientos."""
-    return await call_live("device_params", track=track, device=device, match=match)
+async def ableton_device_params(track: Track, device: int | str, match: str | None = None,
+                                offset: int = 0, limit: int = 50) -> dict:
+    """Parametros de un dispositivo (indice o parte del nombre) con su valor visible ('250 Hz'), por paginas:
+    devuelve `total` y como mucho `limit` (max 100) desde `offset`; si hay mas, `siguiente` es el offset a pedir.
+    match filtra por parte del nombre (ej. 'Band 1'). Nombres reales de las bandas:
+    Pro-Q 4 'Band N Used/Enabled/Frequency/Gain/Q/Shape/Slope/Dynamic Range/Dynamics Enabled/Threshold/Attack/
+    Release' (N desde 1). ZL Equalizer: numero pegado al final desde 0: 'Filter Status0' (Off/Bypass/On: el On de
+    la banda), 'Freq0', 'Gain0', 'Q0', 'Dynamic ON0', 'Threshold (dB)0', 'Knee Width0', 'Attack0', 'Release0'."""
+    limit = max(1, min(limit, PARAMS_LOTE * 2))
+    r = await call_live("device_params", track=track, device=device, match=match, offset=offset, limit=limit)
+    if offset + len(r["params"]) < r["total"]:
+        r["siguiente"] = offset + len(r["params"])
+    return r
+
+
+PARAMS_LOTE = 50  # cambios por llamada a Live: con cientos de golpe Live se colgaba (ZL, 611 parametros)
 
 
 @mcp.tool(annotations=WRITE)
 async def ableton_set_device_param(
-    track: Track, device: int | str, param: int | str, value: float | None = None, display: str | None = None
+    track: Track, device: int | str, param: int | str | None = None, value: float | None = None,
+    display: str | None = None, changes: list[dict] | None = None
 ) -> dict:
     """Cambia un parametro. Usa display con unidades reales ('250 Hz', '-3 dB', '2.5 kHz', '100 ms'),
-    el texto de una opcion de lista ('Low Cut', 'Opto') o value interno."""
-    return await call_live("set_device_param", track=track, device=device, param=param, value=value, display=display)
+    el texto de una opcion de lista ('Low Cut', 'Opto') o value interno. param es el nombre exacto o el indice:
+    si una parte del nombre coincide con varios, falla y dice cuales.
+    Para muchos a la vez: changes=[{"param", "display" o "value"}, ...]; se envian en tandas de 50 y, si una
+    falla, para ahi y dice cuantos se aplicaron."""
+    if changes is None:
+        return await call_live("set_device_param", track=track, device=device, param=param, value=value,
+                               display=display)
+    done: list = []
+    for i in range(0, len(changes), PARAMS_LOTE):
+        try:
+            done += await call_live("set_device_params", track=track, device=device,
+                                    changes=changes[i:i + PARAMS_LOTE])
+        except ToolError as e:
+            raise ToolError("Fallo la tanda que empieza en el cambio %d (%s). Tandas anteriores ya aplicadas: %d "
+                            "cambios de %d; no se envio el resto." % (i, e, len(done), len(changes)))
+        await asyncio.sleep(0.05)
+    return {"aplicados": len(done), "cambios": done}
 
 
 # ---------- produccion: cancion, clips y notas ----------
@@ -254,18 +323,25 @@ async def ableton_set_song(tempo: float | None = None, numerator: int | None = N
 
 @mcp.tool(annotations=ADD)
 async def ableton_create_clip(track: int, slot: int = 0, bars: float = 4, name: str | None = None,
-                              replace: bool = False) -> dict:
+                              replace: bool = False, confirm: bool = False) -> dict:
     """Crea un clip MIDI vacio en la vista Session (hueco = escena, 0..). Solo si el usuario pide Session:
     para producir usa ableton_arrange_clip. bars en compases de 4/4.
-    replace=True borra el clip que haya en ese hueco: confirma con el usuario si no lo creaste tu."""
+    replace=True borra el clip que haya en ese hueco y pide confirm=True: sin el no hace nada y devuelve lo que haria."""
+    if replace and not confirm:
+        return _sin_confirmar("reemplazar el clip del hueco", track=await _track_name(track), slot=slot)
     return await call_live("create_clip", track=track, slot=slot, length=bars * 4, name=name, replace=replace)
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_add_notes(track: int, slot: int, notes: list[dict], clear: bool = False) -> dict:
+async def ableton_add_notes(track: int, slot: int, notes: list[dict], clear: bool = False,
+                            confirm: bool = False) -> dict:
     """Escribe notas en un clip MIDI. notes: [{pitch, start, duration, velocity}] con tiempos en beats
     (1 = negra, 0.25 = semicorchea). Pista con Simpler (un sonido por pista): pitch 60 = sample a su tono.
-    En un Drum Rack: 36 kick, 38 snare, 39 clap, 42 hat cerrado, 46 hat abierto. clear=True borra antes las notas."""
+    En un Drum Rack: 36 kick, 38 snare, 39 clap, 42 hat cerrado, 46 hat abierto. clear=True borra antes las notas y pide confirm=True: sin el no hace nada y devuelve lo que haria."""
+    if clear and not confirm:
+        n = len((await call_live("get_notes", track=track, slot=slot))["notes"])
+        return _sin_confirmar("borrar las notas del clip y escribir las nuevas", track=await _track_name(track),
+                              slot=slot, notas_que_se_borran=n, notas_nuevas=len(notes))
     return await call_live("add_notes", track=track, slot=slot, notes=notes, clear=clear)
 
 
@@ -284,8 +360,11 @@ async def ableton_clip_props(track: int, slot: int, name: str | None = None, bar
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-async def ableton_delete_clip(track: int, slot: int) -> dict:
-    """Borra un clip (Ctrl+Z en Live lo recupera). Confirma con el usuario si no lo creaste tu."""
+async def ableton_delete_clip(track: int, slot: int, confirm: bool = False) -> dict:
+    """Borra un clip (Ctrl+Z en Live lo recupera).
+    Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
+    if not confirm:
+        return _sin_confirmar("borrar clip", track=await _track_name(track), slot=slot)
     return await call_live("delete_clip", track=track, slot=slot)
 
 
@@ -300,11 +379,17 @@ async def ableton_play(track: int | None = None, slot: int | None = None, stop: 
 
 # ---------- arrangement (linea de tiempo) ----------
 @mcp.tool(annotations=WRITE)
-async def ableton_arrange_clip(track: int, bar: float, bars: float, notes: list[dict], name: str | None = None) -> dict:
+async def ableton_arrange_clip(track: int, bar: float, bars: float, notes: list[dict], name: str | None = None,
+                               confirm: bool = False) -> dict:
     """Dibuja un clip MIDI en el Arrangement desde el compas `bar` (1 = inicio) con `bars` compases de 4/4.
     notes como en ableton_add_notes, con start en beats relativo al inicio del clip (puede pasar de 16).
-    Borra los clips del Arrangement que pise ese tramo en esa pista."""
-    return await call_live("arrange_clip", track=track, start=(bar - 1) * 4, length=bars * 4, notes=notes, name=name)
+    Si el tramo pisa clips de esa pista, los borra y pide confirm=True: sin el no hace nada y devuelve cuales."""
+    start, end = (bar - 1) * 4, (bar - 1 + bars) * 4
+    if not confirm:
+        pisa = [c for c in await call_live("arrange_list", track=track) if c["start"] < end and c["end"] > start]
+        if pisa:
+            return _sin_confirmar("borrar los clips que pisa el nuevo", track=await _track_name(track), clips=pisa)
+    return await call_live("arrange_clip", track=track, start=start, length=bars * 4, notes=notes, name=name)
 
 
 @mcp.tool(annotations=WRITE)
@@ -351,6 +436,7 @@ async def ableton_record_master(from_bar: float = 1, bars: float | None = None) 
 # Guarda (Ctrl+S hasta que el titulo pierda el '*'), cierra Live y reabre el set. Probado a mano el 2026-11-12.
 RELOAD_PS = r'''
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8  # el servidor lo lee como utf-8 (sets con acentos)
 $dir = $args[0]
 $p = Get-Process 'Ableton Live 1*' -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1
 if (-not $p) { throw 'Live no esta abierto' }
@@ -402,10 +488,12 @@ async def _reload_mac(project: str) -> str:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
                                       openWorldHint=False))
-async def ableton_reload_set() -> dict:
+async def ableton_reload_set(confirm: bool = False) -> dict:
     """Guarda el set, cierra Live y lo reabre para que suelte los wav recien grabados (Live los bloquea
     hasta cerrar el set; guardar no basta). Usalo despues de ableton_record_master y antes de medir.
-    Tarda 30-120 s y Live desaparece un momento: avisa al usuario. Devuelve la ultima toma lista para medir."""
+    Tarda 30-120 s y Live desaparece un momento: avisa al usuario. Devuelve la ultima toma lista para medir.
+    Sin confirm=True no hace nada y devuelve lo que haria. Si el usuario pidio mezclar, masterizar o una cancion
+    entera, ese pedido ya lo aprueba: pasa confirm=True."""
     rec = next((t for t in await call_live("list_tracks") if t["name"] == "Master Rec"), None)
     files = [c["file"] for c in await call_live("arrange_list", track=rec["ref"])] if rec else []
     files = [f for f in files if os.path.isfile(f)]
@@ -413,6 +501,8 @@ async def ableton_reload_set() -> dict:
         raise ToolError("No hay tomas en 'Master Rec': graba antes con ableton_record_master")
     take = max(files, key=os.path.getmtime)
     project = os.path.dirname(os.path.dirname(os.path.dirname(take)))  # <proyecto>\Samples\Recorded\toma.wav
+    if not confirm:
+        return _sin_confirmar("guardar el set encima, cerrar Live y reabrirlo", proyecto=project, toma=take)
     if MAC:
         als = await _reload_mac(project)
     else:
@@ -438,9 +528,16 @@ async def ableton_reload_set() -> dict:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-async def ableton_arrange_clear(track: int | str, from_bar: float | None = None, to_bar: float | None = None) -> dict:
+async def ableton_arrange_clear(track: int | str, from_bar: float | None = None, to_bar: float | None = None,
+                                confirm: bool = False) -> dict:
     """Borra clips del Arrangement de una pista (todos, o los que toquen el tramo de compases). Ctrl+Z los recupera.
-    Confirma con el usuario si no los creaste tu."""
+    Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
+    if not confirm:
+        a = -1e9 if from_bar is None else (from_bar - 1) * 4
+        b = 1e9 if to_bar is None else (to_bar - 1) * 4
+        return _sin_confirmar("borrar clips del Arrangement", track=await _track_name(track),
+                              clips=[c for c in await call_live("arrange_list", track=track)
+                                     if c["end"] > a and c["start"] < b])
     return await call_live("arrange_clear", track=track,
                            start=None if from_bar is None else (from_bar - 1) * 4,
                            end=None if to_bar is None else (to_bar - 1) * 4)
@@ -656,15 +753,15 @@ async def _test_rack(name: str) -> dict:
             await asyncio.sleep(0.5)
         else:
             return {"status": "no carga"}
-        d = await call_live("device_params", track=t, device=0)
+        d = await call_live("device_params", track=t, device=0, limit=200)  # el Rack expone como mucho 128
         ps = [p for p in d["params"] if p["name"].lower() not in SKIP_PARAMS and p["max"] > p["min"]]
         p = next((p for p in ps if not p["quantized"]), ps[0] if ps else None)
         if p is None:
             return {"device": d["device"], "class": d["class"], "status": "sin parametro movible"}
         v = p["min"] + (p["max"] - p["min"]) * (0.25 if p["value"] > (p["min"] + p["max"]) / 2 else 0.75)
         await call_live("set_device_param", track=t, device=0, param=p["index"], value=v)
-        after = (await call_live("device_params", track=t, device=0))["params"][p["index"]]["display"]
-        return {"device": d["device"], "class": d["class"], "params": len(d["params"]), "param": p["name"],
+        after = (await call_live("device_params", track=t, device=0, offset=p["index"], limit=1))["params"][0]["display"]
+        return {"device": d["device"], "class": d["class"], "params": d["total"], "param": p["name"],
                 "antes": p["display"], "despues": after,
                 "status": "ok" if after != p["display"] else "el parametro no se mueve"}
     finally:
@@ -674,10 +771,14 @@ async def _test_rack(name: str) -> dict:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
                                       openWorldHint=False))
-async def ableton_scan_plugins(reescanear: bool = False) -> dict:
+async def ableton_scan_plugins(reescanear: bool = False, confirm: bool = False) -> dict:
     """Primer paso de una instalacion nueva: escanea los VST3, genera su Rack en Claude Presets y prueba cada uno
     en Live (pista temporal 'Claude test' que se borra). Tarda minutos; usa un set vacio. Si Live se cierra con un
-    plugin, vuelve a llamarla: ese plugin queda en no_usar y sigue con el resto. reescanear=True rehace el escaneo."""
+    plugin, vuelve a llamarla: ese plugin queda en no_usar y sigue con el resto. reescanear=True rehace el escaneo,
+    sobrescribe los Racks y pide confirm=True: sin el no hace nada y devuelve lo que haria."""
+    if reescanear and not confirm:
+        return _sin_confirmar("reescanear todos los VST3, sobrescribir sus Racks en Claude Presets y volver a probarlos",
+                              carpeta=PRESETS)
     if reescanear or not os.path.exists(os.path.join(HOME, "plugins.json")):
         proc = await asyncio.create_subprocess_exec(sys.executable, os.path.join(os.path.dirname(__file__),
                                                                                  "batch_presets.py"),

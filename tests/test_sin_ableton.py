@@ -162,7 +162,9 @@ async def main():
     assert len(song.cue_points) == 2 and song.current_song_time == 4.0
     song.set_or_delete_cue = lambda: song.cue_points.remove(
         next(c for c in song.cue_points if c.time == song.current_song_time))
-    assert await server.ableton_locators(remove=[1, 30]) == [{"name": "Drop", "bar": 49.0}]
+    pre = await server.ableton_locators(remove=[1, 30])  # sin confirm no borra: dice cual borraria
+    assert pre["marcadores"] == [{"name": "Intro", "bar": 1.0}] and len(song.cue_points) == 2, pre
+    assert await server.ableton_locators(remove=[1, 30], confirm=True) == [{"name": "Drop", "bar": 49.0}]
     assert (await server.ableton_set_mixer(track=1, volume_db=-3))["volume"] == "-3.0 dB"
     tracks = await server.ableton_list_tracks()
     assert [t["name"] for t in tracks] == ["Kick", "Bass", "Main"] and tracks[1]["volume"] == "-3.0 dB"
@@ -175,7 +177,39 @@ async def main():
     song.tracks[1].devices = [Obj(name="Pro-Q 4", class_name="PluginDevice",
                                   parameters=[Param("Band 1 Used", str), Param("Band 2 Used", str), Param("Output Level", str)])]
     got = await server.ableton_device_params(track=1, device="Pro-Q", match="band 1")
-    assert [x["name"] for x in got["params"]] == ["Band 1 Used"], got
+    assert [x["name"] for x in got["params"]] == ["Band 1 Used"] and got["total"] == 1, got
+    # paginacion: los cientos de parametros de ZL se leen de 50 en 50
+    zl = Obj(name="ZL Equalizer 2", class_name="PluginDevice",
+             parameters=[Param(n + str(b), lambda v: "%.2f" % v) for b in range(24)
+                         for n in ("Filter Status", "Dynamic ON", "Knee Width", "Freq")])
+    song.tracks[1].devices = [zl]
+    pg = await server.ableton_device_params(track=1, device=0)
+    assert (pg["total"], len(pg["params"]), pg["siguiente"]) == (96, 50, 50), pg
+    last = await server.ableton_device_params(track=1, device=0, offset=50, limit=500)  # limite: 100 por llamada
+    assert len(last["params"]) == 46 and "siguiente" not in last, last
+    # 'On' es ambiguo en ZL (Dynamic ON0...): error con candidatos en vez de mover el primero
+    try:
+        await server.ableton_set_device_param(track=1, device=0, param="On", value=1)
+        raise SystemExit("deberia fallar por ambiguo")
+    except Exception as e:
+        assert "Dynamic ON0" in str(e) and "varios" in str(e), e
+    # escritura por tandas: 120 cambios en 3 tandas; si una falla, no se envia el resto
+    ok = [{"param": "Knee Width%d" % (i % 24), "value": 0.5} for i in range(120)]
+    assert (await server.ableton_set_device_param(track=1, device=0, changes=ok))["aplicados"] == 120
+    sent = []
+    real_call = server.call_live
+    async def spy(type_, **k):
+        sent.append(len(k.get("changes", [])))
+        return await real_call(type_, **k)
+    server.call_live = spy
+    try:
+        await server.ableton_set_device_param(track=1, device=0, changes=ok[:60] + [{"param": "Nada", "value": 0}] + ok)
+        raise SystemExit("deberia fallar en la segunda tanda")
+    except Exception as e:
+        assert "cambio 50" in str(e) and "ya aplicadas: 50" in str(e), e
+    finally:
+        server.call_live = real_call
+    assert sent == [50, 50], sent
     song.tracks[1].devices = []
     # onboarding: perfil vacio -> pide datos; plugins que cierran Live no se ofrecen
     prof = await server.ableton_get_profile()
@@ -229,7 +263,8 @@ async def main():
     assert c["length"] == 4.0 and len(song.tracks[1].clip_slots) == 3
     kick = [{"pitch": 36, "start": b, "duration": 0.25, "velocity": 127} for b in range(4)]
     assert (await server.ableton_add_notes(track=0, slot=2, notes=kick))["total"] == 4
-    assert (await server.ableton_add_notes(track=0, slot=2, notes=kick[:1], clear=True))["total"] == 1
+    assert (await server.ableton_add_notes(track=0, slot=2, notes=kick[:1], clear=True))["notas_que_se_borran"] == 4
+    assert (await server.ableton_add_notes(track=0, slot=2, notes=kick[:1], clear=True, confirm=True))["total"] == 1
     assert (await server.ableton_get_notes(track=0, slot=2))["notes"][0]["pitch"] == 36
     for bad in (lambda: server.ableton_create_clip(track=0, slot=2), lambda: server.ableton_set_song(key="H"),
                 lambda: server.ableton_add_notes(track=0, slot=2, notes=[{"pitch": 200, "start": 0}])):
@@ -238,11 +273,14 @@ async def main():
         except Exception as e:
             assert "deberia" not in str(e), e
     assert (await server.ableton_clip_props(track=0, slot=2, bars=2))["loop"] == [0.0, 8.0]
-    await server.ableton_delete_clip(track=0, slot=2)
+    assert "sin_confirmar" in await server.ableton_delete_clip(track=0, slot=2)
+    await server.ableton_delete_clip(track=0, slot=2, confirm=True)
     a = await server.ableton_arrange_clip(track=0, bar=1, bars=8, notes=kick + [{"pitch": 36, "start": 20}], name="Intro")
     assert (a["start"], a["end"], a["total"]) == (0.0, 32.0, 5)
     await server.ableton_arrange_clip(track=0, bar=9, bars=8, notes=kick)
-    await server.ableton_arrange_clip(track=0, bar=5, bars=2, notes=kick)  # pisa el primero: lo reemplaza
+    pre = await server.ableton_arrange_clip(track=0, bar=5, bars=2, notes=kick)  # pisa el primero: pide confirm
+    assert [c["name"] for c in pre["clips"]] == ["Intro"], pre
+    await server.ableton_arrange_clip(track=0, bar=5, bars=2, notes=kick, confirm=True)
     assert [c["start"] for c in await server.ableton_arrange_list(track=0)] == [32.0, 16.0]
     # automatizacion grabada en tiempo real: los ticks (delay > 0) se ejecutan a mano avanzando el tiempo
     queued, rec = [], []
@@ -304,8 +342,9 @@ async def main():
     song.tracks[0].mute = True
     assert await server._song_end() == 0.0  # pistas en mute (referencia) no cuentan
     song.tracks[0].mute = False
-    assert (await server.ableton_arrange_clear(track=0, from_bar=9))["deleted"] == 1
-    assert (await server.ableton_arrange_clear(track=0))["deleted"] == 1
+    assert len((await server.ableton_arrange_clear(track=0, from_bar=9))["clips"]) == 1
+    assert (await server.ableton_arrange_clear(track=0, from_bar=9, confirm=True))["deleted"] == 1
+    assert (await server.ableton_arrange_clear(track=0, confirm=True))["deleted"] == 1
     assert not song.tracks[0].clip_slots[2].has_clip
 
 asyncio.run(main())
@@ -331,10 +370,11 @@ async def scan_plugins():
         if type_ == "list_tracks":
             return tracks
         if type_ == "device_params":
-            return {"device": "Nuevo", "class": "PluginDevice", "params": [
-                {"index": 0, "name": "Device On", "value": 1, "min": 0, "max": 1, "display": "On", "quantized": True},
-                {"index": 1, "name": "Gain", "value": param["value"], "min": 0, "max": 1,
-                 "display": "%.2f" % param["value"], "quantized": False}]}
+            ps = [{"index": 0, "name": "Device On", "value": 1, "min": 0, "max": 1, "display": "On", "quantized": True},
+                  {"index": 1, "name": "Gain", "value": param["value"], "min": 0, "max": 1,
+                   "display": "%.2f" % param["value"], "quantized": False}]
+            o = k.get("offset", 0)
+            return {"device": "Nuevo", "class": "PluginDevice", "total": 2, "params": ps[o:o + k.get("limit", 50)]}
         if type_ == "set_device_param":
             param["value"] = k["value"]
             return {}
@@ -357,6 +397,7 @@ async def scan_plugins():
         assert inv["no_usar"] == [{"plugin": "Peta 9 A", "estado": "cierra Live"},
                                   {"plugin": "Peta 9 B", "estado": "cierra Live (misma familia)"}], inv
         assert not (await server.ableton_get_profile())["plugins_pendientes"]
+        assert "sin_confirmar" in await server.ableton_scan_plugins(reescanear=True)  # no toca nada sin confirm
     finally:
         server.call_live = real
 
@@ -378,6 +419,21 @@ assert [e.find("ParameterId").get("Value") for e in ps] == ["0", "1", "2"]
 assert [e.get("Id") for e in ps] == ["0", "1", "2"]
 assert v.find("ProcessorState").text.replace("\n", "") == "AB" * 100 and v.find("ControllerState").text is None
 assert v.find("Uid/Fields.3").get("Value") == "1"
+# EQ dinamicos con cientos de parametros: el Rack (128) lleva bandas enteras con lo dinamico y el On real de ZL
+def _p(names): return [{"id": i, "name": n, "flags": 1} for i, n in enumerate(names)]
+proq = ["Output Level"] + ["Band %d %s" % (b, x) for b in range(1, 25) for x in (
+    "Used", "Enabled", "Frequency", "Gain", "Q", "Shape", "Slope", "Stereo Placement", "Speakers", "Dynamic Range",
+    "Dynamics Enabled", "Dynamics Auto", "Threshold", "Attack", "Release", "External Side Chain",
+    "Side Chain Low Frequency", "Side Chain High Frequency", "Solo")]
+got = [p["name"] for p in preset_gen.pick_params(_p(proq))]
+assert {"Band 8 Threshold", "Band 8 Attack", "Band 8 Release", "Band 8 Dynamic Range"} <= set(got), got
+assert not [n for n in got if "Side Chain Low" in n or "Solo" in n], got
+zl = ["Bypass", "Output Gain"] + ["%s%d" % (x, b) for b in range(24) for x in (
+    "Filter Status", "Filter Type", "Order", "LRMode", "Freq", "Gain", "Target Gain", "Q", "Dynamic ON",
+    "Dynamic Learn", "Dynamic Bypass", "Threshold (dB)", "Knee Width", "Attack", "Release", "Side Freq", "Side Q")]
+got = [p["name"] for p in preset_gen.pick_params(_p(zl))]
+assert {"Filter Status3", "Dynamic ON3", "Knee Width3", "Threshold (dB)3", "Release3"} <= set(got), got
+assert "Side Freq0" not in got and len(got) == 128
 # con el Pro-Q 4 real, el Uid debe salir igual que el que escribio Live
 assert preset_gen.uid_fields("72bd57ed605c7e46a64dd2f400758b6f") == [-313016974, 1549813374, -1504849164, 7703407]
 # medicion: lectura del log de ffmpeg y comparacion con referencia

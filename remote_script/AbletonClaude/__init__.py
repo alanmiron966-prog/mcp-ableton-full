@@ -353,6 +353,10 @@ class AbletonClaude(ControlSurface):
             raise ValueError("'%s' no es una pista MIDI" % t.name)
         item = self._file_item(root, parts)
         s, b = self.song(), Live.Application.get_application().browser
+        g = t.group_track if t.is_grouped else None
+        while g is not None:  # una pista dentro de un grupo plegado no se puede seleccionar
+            g.fold_state = 0
+            g = g.group_track if g.is_grouped else None
         s.view.selected_track = t
         if pad is None:
             b.load_item(item)
@@ -366,13 +370,29 @@ class AbletonClaude(ControlSurface):
         b.load_item(item)
         return {"loaded": item.name, "track": t.name, "pad": int(pad), "pad_name": dp.name}
 
-    def cmd_create_track(self, kind="audio", name=None):
+    def cmd_create_track(self, kind="audio", name=None, index=None):
         s = self.song()
-        (s.create_midi_track if kind == "midi" else s.create_audio_track)(-1)  # -1 = al final
-        t = s.tracks[len(s.tracks) - 1]
+        if kind == "return":
+            s.create_return_track()
+            t = s.return_tracks[len(s.return_tracks) - 1]
+            if name:
+                t.name = name
+            return {"index": "r%d" % (len(s.return_tracks) - 1), "name": t.name}
+        i = -1 if index is None else int(index)  # -1 = al final; dentro de un grupo hereda el grupo
+        (s.create_midi_track if kind == "midi" else s.create_audio_track)(i)
+        i = len(s.tracks) - 1 if i < 0 else i
+        t = s.tracks[i]
         if name:
             t.name = name
-        return {"index": len(s.tracks) - 1, "name": t.name}
+        return {"index": i, "name": t.name, "group": t.group_track.name if t.is_grouped else None}
+
+    def cmd_track_props(self, track, name=None, color=None):
+        t = self._track(track)
+        if name:
+            t.name = name
+        if color is not None:
+            t.color = int(color)
+        return {"name": t.name, "color": "#%06X" % t.color}
 
     def cmd_delete_track(self, track):
         s = self.song()
@@ -380,6 +400,13 @@ class AbletonClaude(ControlSurface):
         name = s.tracks[i].name
         s.delete_track(i)
         return {"deleted": name}
+
+    def cmd_delete_device(self, track, device):
+        t = self._track(track)
+        i = int(device)
+        name = t.devices[i].name
+        t.delete_device(i)
+        return {"deleted": name, "track": t.name}
 
     # ---------- produccion: cancion, clips y notas ----------
     def cmd_set_song(self, tempo=None, numerator=None, denominator=None, root_note=None, scale_name=None):
@@ -528,14 +555,30 @@ class AbletonClaude(ControlSurface):
             s.start_playing()
         return {"playing": True}
 
-    def cmd_device_params(self, track, device, match=None):
+    def cmd_device_params(self, track, device, match=None, offset=0, limit=None):
+        """Filtra por nombre y solo lee valor y display de la tanda pedida (ZL tiene 611 parametros)."""
         d = self._device(track, device)
         m = (match or "").lower()
-        return {"device": d.name, "class": d.class_name,
-                "params": [self._param_info(i, p) for i, p in enumerate(d.parameters) if m in p.name.lower()]}
+        hits = [(i, p) for i, p in enumerate(d.parameters) if m in p.name.lower()]
+        offset = int(offset)
+        page = hits[offset:] if limit is None else hits[offset:offset + int(limit)]
+        return {"device": d.name, "class": d.class_name, "total": len(hits), "offset": offset,
+                "params": [self._param_info(i, p) for i, p in page]}
 
     def cmd_set_device_param(self, track, device, param, value=None, display=None):
         return self._set_param(self._find_param(self._device(track, device), param), value=value, display=display)
+
+    def cmd_set_device_params(self, track, device, changes):
+        """Una tanda de cambios [{param, value o display}]; para en el primero que falla y dice cual."""
+        d = self._device(track, device)
+        done = []
+        for n, c in enumerate(changes):
+            try:
+                done.append(self._set_param(self._find_param(d, c["param"]), value=c.get("value"),
+                                            display=c.get("display")))
+            except Exception as e:
+                raise ValueError("cambio %d (%s) fallo: %s. Aplicados antes: %d" % (n, c.get("param"), e, n))
+        return done
 
     @staticmethod
     def _find_param(d, param):
@@ -546,6 +589,9 @@ class AbletonClaude(ControlSurface):
                   [x for x in params if str(param).lower() in x.name.lower()]
         if not matches:
             raise ValueError("'%s' no tiene parametro '%s'. Usa device_params." % (d.name, param))
+        if len(matches) > 1:  # 'On' en ZL coincide con 'Dynamic ON0'...: no elegir uno a ciegas
+            raise ValueError("'%s' coincide con varios parametros de '%s': %s. Usa el nombre exacto o el indice."
+                             % (param, d.name, ", ".join(x.name for x in matches[:12])))
         return matches[0]
 
     def _auto_param(self, track, device, param):

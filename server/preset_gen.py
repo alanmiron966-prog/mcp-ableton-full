@@ -15,7 +15,11 @@ CAN_AUTOMATE, READ_ONLY, HIDDEN = 1, 2, 16
 KEYWORDS = ["used", "enabled", "frequency", "freq", "gain", " q", "shape", "slope", "mix", "output", "threshold",
             "ratio", "attack", "release", "knee", "range", "drive", "input", "decay", "size", "width", "time",
             "feedback", "lookahead", "ceiling", "style", "mode"]
-BAND_ESSENTIAL = 8  # used, enabled, frequency, freq, gain, " q", shape, slope
+# por banda, con el nombre sin el numero: lo de un EQ dinamico (Pro-Q 4 y ZL Equalizer con sus nombres reales).
+# 'filter status' es el On/Off/Bypass de la banda en ZL; las frecuencias del side chain quedan fuera.
+BAND_KEYS = ["used", "enabled", "filter status", "frequency", "freq", "gain", "q", "shape", "filter type", "slope",
+             "order", "dynamic range", "dynamics enabled", "dynamic on", "threshold", "knee", "attack", "release",
+             "target gain", "external side chain"]
 
 
 def uid_fields(cid_hex):
@@ -34,12 +38,15 @@ def pick_params(params, limit=MAX_PARAMS):
         return ok
 
     def score(p):
-        n = " " + p["name"].lower()
-        hit = next((i for i, k in enumerate(KEYWORDS) if k in n), len(KEYWORDS))
-        band = re.search(r"band (\d+)", n)
-        # global con palabra clave, o banda con lo esencial (used..slope) -> primero; luego el resto
-        tier = 0 if (hit < (BAND_ESSENTIAL if band else len(KEYWORDS))) else 1
-        return (tier, int(band.group(1)) if band else 0, hit)
+        n = p["name"].lower().strip()
+        band = re.match(r"band (\d+) (.*)", n) or re.match(r"(\D*?)\s*(\d+)$", n)
+        if not band:  # global: con palabra clave primero
+            hit = next((i for i, k in enumerate(KEYWORDS) if k in " " + n), len(KEYWORDS))
+            return (0 if hit < len(KEYWORDS) else 1, 0, hit)
+        # banda: 'Band 3 Gain' (Pro-Q) o 'Gain3' (ZL); lo de BAND_KEYS de la banda 1, luego de la 2...
+        num, rest = (band.group(1), band.group(2)) if n.startswith("band ") else (band.group(2), band.group(1))
+        hit = next((i for i, k in enumerate(BAND_KEYS) if rest.startswith(k)), len(BAND_KEYS))
+        return (0 if hit < len(BAND_KEYS) else 1, int(num) + 1, hit)
 
     chosen = {p["id"] for p in sorted(ok, key=score)[:limit]}
     return [p for p in ok if p["id"] in chosen]  # mantiene el orden del plugin

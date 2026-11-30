@@ -21,9 +21,28 @@ solo en 127.0.0.1:9877.
 3. Abre Live > Preferencias > Link, Tempo & MIDI > Control Surface: **AbletonClaude**.
 4. En Claude Code, `/mcp` debe mostrar `ableton` conectado.
 
-En Mac: la primera vez que Claude lea el nombre del set o lo recargue (`ableton_reload_set`), macOS pide permiso
-de Accesibilidad/Automatizacion para la terminal (Ajustes > Privacidad y seguridad). Los plugins se buscan en
-`/Library/Audio/Plug-Ins/VST3` y `~/Library/Audio/Plug-Ins/VST3`.
+### Instalacion en Mac, paso a paso
+
+1. Instala las herramientas desde Terminal: `brew install uv ffmpeg git` (sin Homebrew:
+   [brew.sh](https://brew.sh)) y Claude Code.
+2. Abre Live una vez y cierralo: asi crea sus preferencias en `~/Library/Preferences/Ableton`, de donde
+   `install.py` saca la User Library.
+3. `git clone https://github.com/alanmiron966-prog/mcp-ableton-full.git && cd mcp-ableton-full`
+4. `python3 install.py`: copia el Remote Script a `<User Library>/Remote Scripts/AbletonClaude` y registra el
+   servidor en Claude Code.
+5. Abre Live > Settings > Link, Tempo & MIDI > Control Surface: **AbletonClaude**.
+6. La primera vez que Claude lea el nombre del set o lo recargue (`ableton_reload_set`), macOS pide permiso de
+   Accesibilidad y Automatizacion para la terminal (Ajustes del Sistema > Privacidad y seguridad): aceptalo.
+7. Los plugins se buscan en `/Library/Audio/Plug-Ins/VST3` y `~/Library/Audio/Plug-Ins/VST3` (los AU no).
+
+## Acciones que borran o sobrescriben
+
+Borrar pistas, dispositivos, clips o marcadores, dibujar encima de clips, reemplazar notas, reescanear los
+plugins y guardar/cerrar/reabrir el set (`ableton_reload_set`) piden `confirm=true`. Sin el, la herramienta no
+toca nada y devuelve lo que haria, para que Claude te lo ensene antes.
+
+Los plugins con cientos de parametros (ZL Equalizer tiene 611) se leen por paginas (`offset`, `limit`, max 100)
+y se escriben en tandas de 50 (`changes`); si una tanda falla, no se envia el resto.
 
 ## Primer uso
 
