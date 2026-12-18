@@ -124,14 +124,24 @@ class AbletonClaude(ControlSurface):
 
     # ---------- utilidades ----------
     def _track(self, ref):
-        """ref: indice (0..), 'master', o 'r0','r1'... para pistas de retorno."""
+        """ref: indice (0..), 'master', 'r0','r1'... para retornos, o el nombre de la pista (los indices se
+        recorren al mover pistas; el nombre no)."""
         song = self.song()
-        r = str(ref).lower()
+        r = str(ref).strip().lower()
         if r == "master":
             return song.master_track
-        if r.startswith("r"):
+        if re.match(r"^r\d+$", r):
             return song.return_tracks[int(r[1:])]
-        return song.tracks[int(ref)]
+        if re.match(r"^-?\d+$", r):
+            return song.tracks[int(r)]
+        tracks = list(song.tracks) + list(song.return_tracks)
+        hits = [t for t in tracks if t.name.strip().lower() == r] or [t for t in tracks if r in t.name.lower()]
+        if len(hits) == 1:
+            return hits[0]
+        if not hits:
+            raise ValueError("No hay pista '%s'. Hay: %s" % (ref, [t.name for t in tracks]))
+        raise ValueError("'%s' coincide con varias pistas: %s. Usa el nombre exacto o el indice."
+                         % (ref, [t.name for t in hits]))
 
     @staticmethod
     def _unwrap(d):
@@ -143,6 +153,13 @@ class AbletonClaude(ControlSurface):
 
     def _device(self, track_ref, device):
         devs = list(self._track(track_ref).devices)
+        if "/" in str(device):
+            # ruta dentro de Racks: "0/1/2" = dispositivo 0, su cadena 1, el dispositivo 2 de esa cadena
+            p = [int(x) for x in str(device).split("/")]
+            d = devs[p[0]]
+            for c, i in zip(p[1::2], p[2::2]):
+                d = list(list(d.chains)[c].devices)[i]
+            return d
         if isinstance(device, int) or str(device).isdigit():
             return self._unwrap(devs[int(device)])
         for d in devs:
@@ -327,7 +344,7 @@ class AbletonClaude(ControlSurface):
         q = name.lower()
         hits = [it for _, root in self._browser_roots(source) for it in self._walk(root) if q in it.name.lower()]
         # exacto primero: 'Pro-Q 4' (VST3) no debe cargar 'FabFilter Pro-Q 4' (VST2)
-        hits.sort(key=lambda it: it.name.lower() != q)
+        hits.sort(key=lambda it: it.name.lower() not in (q, q + ".adg"))
         if hits:
             self.song().view.selected_track = t
             Live.Application.get_application().browser.load_item(hits[0])
@@ -396,7 +413,7 @@ class AbletonClaude(ControlSurface):
 
     def cmd_delete_track(self, track):
         s = self.song()
-        i = int(track)
+        i = list(s.tracks).index(self._track(track))
         name = s.tracks[i].name
         s.delete_track(i)
         return {"deleted": name}
@@ -562,8 +579,11 @@ class AbletonClaude(ControlSurface):
         hits = [(i, p) for i, p in enumerate(d.parameters) if m in p.name.lower()]
         offset = int(offset)
         page = hits[offset:] if limit is None else hits[offset:offset + int(limit)]
-        return {"device": d.name, "class": d.class_name, "total": len(hits), "offset": offset,
-                "params": [self._param_info(i, p) for i, p in page]}
+        out = {"device": d.name, "class": d.class_name, "total": len(hits), "offset": offset,
+               "params": [self._param_info(i, p) for i, p in page]}
+        if getattr(d, "can_have_chains", False):
+            out["chains"] = [{"name": c.name, "devices": [x.name for x in c.devices]} for c in d.chains]
+        return out
 
     def cmd_set_device_param(self, track, device, param, value=None, display=None):
         return self._set_param(self._find_param(self._device(track, device), param), value=value, display=display)
@@ -607,24 +627,131 @@ class AbletonClaude(ControlSurface):
             raise ValueError("mixer: usa volume, pan o 'send N'")
         return self._find_param(self._device(track, device), param)
 
-    def cmd_arrange_automation(self, track, device, param, points):
-        """Graba automatizacion en el Arrangement en tiempo real (la API no deja escribirla directo).
-        points: [{beat (absoluto), value o display}], rampa lineal. Vuelve enseguida; la grabacion dura lo que el tramo."""
-        s = self.song()
-        p = self._auto_param(track, device, param)
-        pts = sorted((float(x["beat"]), self._to_value(p, x["display"]) if "display" in x else float(x["value"]))
-                     for x in points)
-        if len(pts) < 2:
-            raise ValueError("Hacen falta al menos dos puntos")
-        if getattr(self, "_rec", None):
-            raise ValueError("Ya hay una grabacion de automatizacion en curso")
-        start, end = pts[0][0], pts[-1][0]
-
+    @staticmethod
+    def _ramp(pts):
+        """Valor en t con rampa lineal entre puntos [(beat, valor)] ordenados."""
         def at(t):
             for (b0, v0), (b1, v1) in zip(pts, pts[1:]):
                 if t <= b1:
                     return v0 + (v1 - v0) * max(0.0, t - b0) / ((b1 - b0) or 1)
             return pts[-1][1]
+        return at
+
+    def _points(self, p, points):
+        return sorted((float(x["beat"]), self._to_value(p, x["display"]) if "display" in x else float(x["value"]))
+                      for x in points)
+
+    def cmd_clip_automation(self, track, slot, device, param, points, clear=False):
+        """Escribe la envolvente de un clip de Session directo (sin reproducir). points: [{beat (relativo al clip),
+        value o display}], rampa lineal en pasos de 1/16. La API no deja hacerlo en clips del Arrangement."""
+        c = self._clip(track, slot)
+        p = self._auto_param(track, device, param)
+        pts = self._points(p, points)
+        if len(pts) < 2:
+            raise ValueError("Hacen falta al menos dos puntos")
+        env = c.automation_envelope(p)
+        if env is None:
+            env = c.create_automation_envelope(p)
+        elif clear:
+            c.clear_envelope(p)
+            env = c.create_automation_envelope(p)
+        at, step = self._ramp(pts), 0.25
+        n = 0
+        for (b0, v0), (b1, v1) in zip(pts, pts[1:]):
+            if v0 == v1:  # tramo plano: un solo paso
+                env.insert_step(b0, b1 - b0, v0)
+                n += 1
+                continue
+            t = b0
+            while t < b1 - 1e-9:
+                env.insert_step(t, min(step, b1 - t), max(p.min, min(p.max, at(t))))
+                t += step
+                n += 1
+        env.insert_step(pts[-1][0], step, pts[-1][1])
+        return {"clip": c.name, "param": p.name, "steps": n + 1,
+                # value_at_time(b) da el valor justo antes de b (limite por la izquierda): se lee un pelo despues
+                "check": [{"beat": b, "display": p.str_for_value(env.value_at_time(b + 1e-3))} for b, _ in pts]}
+
+    def cmd_param_probe(self, track, device, param, points, restore=None):
+        """Para escribir automatizacion en el .als: pone el parametro en un valor testigo para encontrarlo en el
+        archivo al guardar (restore=valor lo devuelve a su sitio). Tambien convierte los puntos a valor interno."""
+        p = self._auto_param(track, device, param)
+        if restore is not None:
+            p.value = float(restore)
+            p.re_enable_automation()
+            return {"restored": p.str_for_value(p.value)}
+        if not p.is_enabled:
+            raise ValueError("El parametro '%s' esta bloqueado (mapeado)" % p.name)
+        orig = p.value
+        span = p.max - p.min
+        cands = [p.min + span * f for f in (0.6180339, 0.3819661, 0.5, 0.25)]
+        if p.is_quantized:
+            cands = [float(v) for v in range(int(p.min), int(p.max) + 1)]
+        sentinel = next(v for v in cands if abs(v - orig) > span * 1e-3)
+        p.value = sentinel
+        pts = self._points(p, points)
+        t = self._track(track)
+        return {"param": p.name, "track": t.name, "orig": orig, "sentinel": sentinel,
+                "orig_display": p.str_for_value(orig), "sentinel_display": p.str_for_value(sentinel),
+                "points": [{"beat": b, "value": v, "display": p.str_for_value(v)} for b, v in pts],
+                "mixer": str(device).lower() == "mixer"}
+
+    def cmd_plugin_presets(self, track, device, select=None):
+        """Presets (programas) que ofrece un plugin VST/AU y cual esta puesto; select = indice o nombre."""
+        d = self._device(track, device)
+        if not hasattr(d, "presets"):
+            raise ValueError("'%s' no es un plugin VST/AU (es %s)" % (d.name, d.class_name))
+        names = list(d.presets)
+        if select is not None:
+            if isinstance(select, int) or str(select).isdigit():
+                i = int(select)
+            else:
+                q = str(select).lower()
+                i = next((k for k, n in enumerate(names) if n.lower() == q), None)
+                if i is None:
+                    i = next((k for k, n in enumerate(names) if q in n.lower()), None)
+                if i is None:
+                    raise ValueError("'%s' no tiene el preset '%s'" % (d.name, select))
+            d.selected_preset_index = i
+        return {"device": d.name, "selected": d.selected_preset_index, "presets": names[:200], "total": len(names)}
+
+    def cmd_load_preset(self, track, device, name, root=None, parts=None):
+        """Carga un preset sobre un dispositivo que ya esta en la pista (hotswap del browser): por nombre en el
+        browser (sus presets en Plug-ins y User Library) o un archivo de Places (root + parts)."""
+        d = self._device(track, device)
+        b = Live.Application.get_application().browser
+        if parts:
+            item = self._file_item(root, parts)
+        else:
+            q = str(name).lower()
+            hits = [it for _, r in self._browser_roots("all") for it in self._walk(r)
+                    if q in it.name.lower() and it.name.lower() != d.name.lower()]
+            hits.sort(key=lambda it: it.name.lower().rsplit(".", 1)[0] != q)
+            if not hits:
+                raise ValueError("No encontre el preset '%s' en el browser" % name)
+            item = hits[0]
+        t = self._track(track)
+        self.song().view.selected_track = t
+        self.song().view.select_device(d)
+        b.hotswap_target = d
+        try:
+            b.load_item(item)
+        finally:
+            b.hotswap_target = None  # si no, el browser sigue en hotswap y los siguientes load_device no encuentran nada
+        return {"loaded": item.name, "device": d.name, "track": t.name}
+
+    def cmd_arrange_automation(self, track, device, param, points):
+        """Graba automatizacion en el Arrangement en tiempo real (la API no deja escribirla directo).
+        points: [{beat (absoluto), value o display}], rampa lineal. Vuelve enseguida; la grabacion dura lo que el tramo."""
+        s = self.song()
+        p = self._auto_param(track, device, param)
+        pts = self._points(p, points)
+        if len(pts) < 2:
+            raise ValueError("Hacen falta al menos dos puntos")
+        if getattr(self, "_rec", None):
+            raise ValueError("Ya hay una grabacion de automatizacion en curso")
+        start, end = pts[0][0], pts[-1][0]
+        at = self._ramp(pts)
 
         armed = [t for t in s.tracks if t.can_be_armed and t.arm]
         for t in armed:  # sin pistas armadas solo se graba automatizacion
@@ -634,6 +761,7 @@ class AbletonClaude(ControlSurface):
         s.re_enable_automation()  # si el parametro esta en override, Live no graba encima
 
         def finish():
+            s.stop_playing()  # que no siga sonando al acabar la grabacion
             s.re_enable_automation()  # mover el parametro sin grabar lo deja en override
             self._end_rec()
 

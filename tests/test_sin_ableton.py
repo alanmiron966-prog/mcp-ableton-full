@@ -293,6 +293,7 @@ async def main():
     song.is_playing = False
     play = lambda: setattr(song, "is_playing", True)
     song.continue_playing = lambda: queued.append(lambda: queued.append(play))  # arranca despues del salto
+    song.stop_playing = lambda: setattr(song, "is_playing", False)
     for t in song.tracks:
         t.can_be_armed, t.arm = True, t is song.tracks[1]
     vol = song.tracks[0].mixer_device.volume
@@ -306,6 +307,7 @@ async def main():
         song.current_song_time += 0.5
     assert not any(r for t, r, _ in rec if t < 8) and (10.0, True, 0.4) in rec, rec  # preroll sin grabar, rampa a mitad
     assert not song.record_mode and vol.value == 0.8 and song.tracks[1].arm and surface._rec is None
+    assert not song.is_playing  # al acabar la grabacion el transporte se para solo
     # grabar el master por Resampling en una pista nueva; al acabar se desarma y se para
     def new_audio(i):
         t = track("x"); t.can_be_armed, t.arm = True, False
@@ -419,6 +421,14 @@ assert [e.find("ParameterId").get("Value") for e in ps] == ["0", "1", "2"]
 assert [e.get("Id") for e in ps] == ["0", "1", "2"]
 assert v.find("ProcessorState").text.replace("\n", "") == "AB" * 100 and v.find("ControllerState").text is None
 assert v.find("Uid/Fields.3").get("Value") == "1"
+# instrumentos (Serum): mismo plugin dentro de un Instrument Rack, sin otros dispositivos de la plantilla
+irack = preset_gen.build_rack(dict(fake, name="Fake Synth", sub="Instrument|Synth"))
+iv = irack.findall(".//InstrumentBranchPreset/DevicePresets/*")
+assert [e.tag for e in iv] == ["Vst3Preset"] and len(iv[0].find("ParameterSettings")) == 3
+assert irack.find(".//InstrumentGroupDevice/UserName").get("Value") == "Fake Synth"
+# automatizacion escrita en el .als
+import alsauto  # noqa: E402
+alsauto._selftest()
 # EQ dinamicos con cientos de parametros: el Rack (128) lleva bandas enteras con lo dinamico y el On real de ZL
 def _p(names): return [{"id": i, "name": n, "flags": 1} for i, n in enumerate(names)]
 proq = ["Output Level"] + ["Band %d %s" % (b, x) for b in range(1, 25) for x in (

@@ -23,6 +23,17 @@ solo en 127.0.0.1:9877.
 
 ### Instalacion en Mac, paso a paso
 
+> **Aviso:** la version para Mac no esta probada en una Mac. Esta escrita y revisada desde Windows; si algo
+> falla, abre un issue con lo que veas.
+
+Rutas que usa en macOS:
+
+- Remote Script: `~/Music/Ableton/User Library/Remote Scripts/AbletonClaude` (o la User Library que tengas
+  configurada en Live, que `install.py` lee de `~/Library/Preferences/Ableton/Live 12.x/Preferences/Library.cfg`).
+- Plugins VST3: `/Library/Audio/Plug-Ins/VST3` y `~/Library/Audio/Plug-Ins/VST3`.
+- Datos del MCP (perfil, escaneos): `~/.ableton-mcp`.
+
+
 1. Instala las herramientas desde Terminal: `brew install uv ffmpeg git` (sin Homebrew:
    [brew.sh](https://brew.sh)) y Claude Code.
 2. Abre Live una vez y cierralo: asi crea sus preferencias en `~/Library/Preferences/Ableton`, de donde
@@ -60,6 +71,16 @@ y se escriben en tandas de 50 (`changes`); si una tanda falla, no se envia el re
   EQ, bombeo con el kick, reverb/delay y paneo, y lo comprueba midiendo el master contra tu referencia.
 - Samples: escanea tus librerias y las busca por tipo (kick, clap, hat_closed...).
 - Si actualizas el Remote Script y no reinicias Live, `ableton_status` lo avisa.
+- **Pistas por nombre**: todas las herramientas aceptan el nombre de la pista ("Bajo") ademas del indice, asi
+  que mover pistas no rompe nada. Un nombre ambiguo da error con la lista de candidatas.
+- **Automatizacion directa**: `ableton_clip_automation` escribe la envolvente de un clip de Session al instante;
+  `ableton_write_automation` escribe la del Arrangement en el .als (guarda, cierra Live, edita y reabre, unos
+  30 s, con respaldo en la carpeta Backup del proyecto; solo Windows). `ableton_arrange_automation` sigue
+  grabando en tiempo real y ahora para el transporte sola al acabar.
+- **Serum y otros plugins**: `ableton_scan_plugins` genera tambien Racks para instrumentos VST3 (Serum, Serum 2)
+  con 128 parametros expuestos, que se leen y mueven como los de cualquier efecto. `ableton_plugin_presets`
+  lista y elige los programas que expone un plugin y `ableton_load_preset` carga un preset (.vstpreset, .adv o
+  un archivo de Places) sobre el plugin que ya esta en la pista.
 
 ## Medir el master sin exportar
 
@@ -70,7 +91,12 @@ la toma para `ableton_analyze_audio` o `ableton_compare_reference`.
 ## Limites conocidos
 
 - Tras actualizar el Remote Script hay que reiniciar Live: cambiar el Control Surface no recarga el codigo.
-- La automatizacion del Arrangement se graba en tiempo real (la API de Live no deja escribirla directa).
+- La API de Live no deja escribir la automatizacion del Arrangement: `ableton_write_automation` la escribe en el
+  .als y por eso cierra y reabre Live. En Mac todavia no existe; alli se graba en tiempo real.
+- Los presets propios de Serum (.SerumPreset, .fxp) no se cargan desde Live: guardalos como .vstpreset o
+  cargalos desde el navegador de Serum.
+- Un plugin cargado suelto (sin el Rack de `ableton_scan_plugins`) solo muestra "Device On": Live no expone sus
+  parametros hasta configurarlos.
 - Ozone cuelga Live al cargarlo desde el MCP.
 
 ## Pruebas

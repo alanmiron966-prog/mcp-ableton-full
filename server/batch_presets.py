@@ -56,8 +56,8 @@ def main(vst3_dir=None, out_dir=OUT_DIR, only_failed=False):
             entries, row["status"] = [], "error: %s" % e
         for e in entries:
             item = dict(row, name=e["name"], sub=e["sub"], params=len(e["params"]))
-            if "Instrument" in e["sub"] or "Fx" not in e["sub"]:
-                item["status"] = "saltado: no es efecto"  # shortcut: instrumentos necesitan Instrument Rack
+            if "Instrument" not in e["sub"] and "Fx" not in e["sub"]:
+                item["status"] = "saltado: ni efecto ni instrumento"
             elif not e["params"]:
                 item["status"] = "saltado: sin parametros"
             else:

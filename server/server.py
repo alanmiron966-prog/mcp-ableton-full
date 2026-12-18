@@ -1,6 +1,7 @@
 """MCP server: puente entre Claude y el Remote Script AbletonClaude (socket local 127.0.0.1:9877)."""
 import asyncio
 import hashlib
+import shutil
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import sys
 import time
 from typing import Any, Literal
 
+import alsauto
 import analysis
 import livepaths
 from mcp.server.mcpserver import MCPServer
@@ -46,7 +48,7 @@ mcp = MCPServer(
     "ableton_mcp",
     instructions=(
         "Si piden mezclar el track (\"mezcla mi track\", \"mezclalo\"), sigue esta receta:\n" + MEZCLA + "\n"
-        "Controla Ableton Live abierto. Pistas: indice 0.., 'r0' para retornos, 'master'. "
+        "Controla Ableton Live abierto. Pistas: indice 0.., 'r0' para retornos, 'master', o su nombre (mejor el nombre: los indices se recorren al mover pistas). "
         "Antes de tocar un plugin, mira sus parametros con ableton_device_params. "
         "Para valores reales usa display (ej. '250 Hz', '-3 dB'); el servidor convierte. "
         "Al empezar llama a ableton_status: si trae 'aviso', diselo al usuario antes de seguir. "
@@ -235,7 +237,7 @@ async def ableton_track_props(track: Track, name: str | None = None, color: str 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
                                       openWorldHint=False))
-async def ableton_delete_track(track: int, confirm: bool = False) -> dict:
+async def ableton_delete_track(track: Track, confirm: bool = False) -> dict:
     """Borra una pista (se puede deshacer con Ctrl+Z en Live).
     Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
     if not confirm:
@@ -249,7 +251,7 @@ async def ableton_delete_device(track: Track, device: int, confirm: bool = False
     """Quita el dispositivo `device` (indice en la cadena) de la pista. Se deshace con Ctrl+Z en Live.
     Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
     if not confirm:
-        t = next((t for t in await call_live("list_tracks") if str(t["ref"]) == str(track)), {})
+        t = next((t for t in await call_live("list_tracks") if str(track) in (str(t["ref"]), t["name"])), {})
         devs = t.get("devices", [])
         return _sin_confirmar("quitar dispositivo", track=t.get("name", track),
                               device=devs[device] if 0 <= device < len(devs) else device)
@@ -261,6 +263,7 @@ async def ableton_device_params(track: Track, device: int | str, match: str | No
                                 offset: int = 0, limit: int = 50) -> dict:
     """Parametros de un dispositivo (indice o parte del nombre) con su valor visible ('250 Hz'), por paginas:
     devuelve `total` y como mucho `limit` (max 100) desde `offset`; si hay mas, `siguiente` es el offset a pedir.
+    Dentro de Racks: device '0/1/2' = dispositivo 0, su cadena 1, dispositivo 2; un Rack trae 'chains'.
     match filtra por parte del nombre (ej. 'Band 1'). Nombres reales de las bandas:
     Pro-Q 4 'Band N Used/Enabled/Frequency/Gain/Q/Shape/Slope/Dynamic Range/Dynamics Enabled/Threshold/Attack/
     Release' (N desde 1). ZL Equalizer: numero pegado al final desde 0: 'Filter Status0' (Off/Bypass/On: el On de
@@ -322,7 +325,7 @@ async def ableton_set_song(tempo: float | None = None, numerator: int | None = N
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_create_clip(track: int, slot: int = 0, bars: float = 4, name: str | None = None,
+async def ableton_create_clip(track: Track, slot: int = 0, bars: float = 4, name: str | None = None,
                               replace: bool = False, confirm: bool = False) -> dict:
     """Crea un clip MIDI vacio en la vista Session (hueco = escena, 0..). Solo si el usuario pide Session:
     para producir usa ableton_arrange_clip. bars en compases de 4/4.
@@ -333,7 +336,7 @@ async def ableton_create_clip(track: int, slot: int = 0, bars: float = 4, name: 
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_add_notes(track: int, slot: int, notes: list[dict], clear: bool = False,
+async def ableton_add_notes(track: Track, slot: int, notes: list[dict], clear: bool = False,
                             confirm: bool = False) -> dict:
     """Escribe notas en un clip MIDI. notes: [{pitch, start, duration, velocity}] con tiempos en beats
     (1 = negra, 0.25 = semicorchea). Pista con Simpler (un sonido por pista): pitch 60 = sample a su tono.
@@ -346,13 +349,13 @@ async def ableton_add_notes(track: int, slot: int, notes: list[dict], clear: boo
 
 
 @mcp.tool(annotations=READ)
-async def ableton_get_notes(track: int, slot: int) -> dict:
+async def ableton_get_notes(track: Track, slot: int) -> dict:
     """Notas de un clip MIDI (pitch, start, duration, velocity), su duracion y zona de loop en beats."""
     return await call_live("get_notes", track=track, slot=slot)
 
 
 @mcp.tool(annotations=WRITE)
-async def ableton_clip_props(track: int, slot: int, name: str | None = None, bars: float | None = None) -> dict:
+async def ableton_clip_props(track: Track, slot: int, name: str | None = None, bars: float | None = None) -> dict:
     """Renombra un clip o cambia su duracion de loop (bars en compases de 4/4)."""
     return await call_live("clip_props", track=track, slot=slot, name=name,
                            length=None if bars is None else bars * 4)
@@ -360,7 +363,7 @@ async def ableton_clip_props(track: int, slot: int, name: str | None = None, bar
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
                                       openWorldHint=False))
-async def ableton_delete_clip(track: int, slot: int, confirm: bool = False) -> dict:
+async def ableton_delete_clip(track: Track, slot: int, confirm: bool = False) -> dict:
     """Borra un clip (Ctrl+Z en Live lo recupera).
     Sin confirm=True no hace nada y devuelve lo que haria: ensenaselo al usuario y repite con confirm=True."""
     if not confirm:
@@ -369,7 +372,7 @@ async def ableton_delete_clip(track: int, slot: int, confirm: bool = False) -> d
 
 
 @mcp.tool(annotations=WRITE)
-async def ableton_play(track: int | None = None, slot: int | None = None, stop: bool = False,
+async def ableton_play(track: Track | None = None, slot: int | None = None, stop: bool = False,
                        from_bar: float | None = None) -> dict:
     """Reproduce: con track y slot lanza ese clip de Session; from_bar (1 = inicio) para los clips de Session
     y toca el Arrangement desde ese compas; sin nada arranca el transporte. stop=True para todo."""
@@ -379,7 +382,7 @@ async def ableton_play(track: int | None = None, slot: int | None = None, stop: 
 
 # ---------- arrangement (linea de tiempo) ----------
 @mcp.tool(annotations=WRITE)
-async def ableton_arrange_clip(track: int, bar: float, bars: float, notes: list[dict], name: str | None = None,
+async def ableton_arrange_clip(track: Track, bar: float, bars: float, notes: list[dict], name: str | None = None,
                                confirm: bool = False) -> dict:
     """Dibuja un clip MIDI en el Arrangement desde el compas `bar` (1 = inicio) con `bars` compases de 4/4.
     notes como en ableton_add_notes, con start en beats relativo al inicio del clip (puede pasar de 16).
@@ -393,15 +396,25 @@ async def ableton_arrange_clip(track: int, bar: float, bars: float, notes: list[
 
 
 @mcp.tool(annotations=WRITE)
-async def ableton_arrange_automation(track: int | str, device: str | int, param: str | int,
+async def ableton_arrange_automation(track: Track, device: str | int, param: str | int,
                                      points: list[dict]) -> dict:
-    """Graba automatizacion en el Arrangement. Live la graba en tiempo real: reproduce desde un compas
-    antes del primer punto hasta el ultimo, asi que tarda lo que dure el tramo (recording_seconds); no
-    lances otra hasta que termine. device: indice o nombre, o "mixer" con param "volume", "pan", "send 0".
+    """Graba automatizacion en el Arrangement en tiempo real: reproduce desde un compas antes del primer punto
+    hasta el ultimo, tarda lo que dure el tramo (recording_seconds) y al acabar para el transporte solo; no
+    lances otra hasta que termine. Para escribirla sin reproducir usa ableton_write_automation. device: indice o nombre, o "mixer" con param "volume", "pan", "send 0".
     points: [{"bar": compas (1 = inicio, admite decimales), "display": "-12 dB" | "800 Hz"} o {"bar", "value"}];
     rampa lineal entre puntos. Mira los parametros antes con ableton_device_params."""
     pts = [{**{k: v for k, v in x.items() if k != "bar"}, "beat": (x["bar"] - 1) * 4} for x in points]
     return await call_live("arrange_automation", track=track, device=device, param=param, points=pts)
+
+
+@mcp.tool(annotations=WRITE)
+async def ableton_clip_automation(track: Track, slot: int, device: str | int, param: str | int, points: list[dict],
+                                  clear: bool = False) -> dict:
+    """Escribe la automatizacion de un clip de Session directo en su envolvente, sin reproducir.
+    points: [{"beat": beat relativo al clip, "display": "-12 dB"} o {"beat", "value"}], rampa lineal.
+    device/param como en ableton_arrange_automation. clear=True borra antes la envolvente de ese parametro."""
+    return await call_live("clip_automation", track=track, slot=slot, device=device, param=param,
+                           points=points, clear=clear)
 
 
 @mcp.tool(annotations=READ)
@@ -524,6 +537,156 @@ async def ableton_reload_set(confirm: bool = False) -> dict:
     else:
         raise ToolError("Live se reabrio pero AbletonClaude no responde despues de 3 minutos")
     return {"set": als, "toma": take}
+
+
+SAVE_PS = r'''
+$ErrorActionPreference = 'Stop'
+$p = Get-Process 'Ableton Live 1*' -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1
+if (-not $p) { throw 'Live no esta abierto' }
+$sh = New-Object -ComObject WScript.Shell
+for ($i = 0; $i -lt 6; $i++) {
+  $p.Refresh(); if ($p.MainWindowTitle -notmatch '\*') { break }
+  [void]$sh.AppActivate($p.Id); Start-Sleep -Milliseconds 500; $sh.SendKeys('^s'); Start-Sleep 2
+}
+$p.Refresh(); if ($p.MainWindowTitle -match '\*') { throw 'No pude guardar el set: el titulo sigue con *' }
+if ($args[0] -eq 'close') {
+  [void]$p.CloseMainWindow()
+  if (-not $p.WaitForExit(90000)) { throw 'Live no se cerro en 90 s (hay un dialogo abierto?)' }
+}
+'''
+
+
+async def _save_live(close: bool = False) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        "powershell", "-NoProfile", "-NonInteractive", "-Command", "& {%s} '%s'" % (SAVE_PS, "close" if close else ""),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    _, err = await asyncio.wait_for(proc.communicate(), 120)
+    if proc.returncode:
+        raise ToolError("No pude guardar%s: %s" % (" y cerrar Live" if close else "",
+                        (err.decode(errors="replace").strip().splitlines() or ["?"])[0]))
+
+
+def _find_als(name: str, since: float) -> str:
+    """Ruta del set recien guardado: el '<name>.als' modificado despues de `since` en las carpetas del usuario."""
+    home = os.path.expanduser("~")
+    roots = [os.path.join(home, d) for d in os.listdir(home)
+             if d in ("Desktop", "Documents", "Music", "Escritorio") or d.startswith("OneDrive")]
+    hits = []
+    for root in roots:
+        base = root.count(os.sep)
+        for dp, dns, fns in os.walk(root):
+            if dp.count(os.sep) - base >= 6:
+                dns[:] = []
+            if name + ".als" in fns:
+                f = os.path.join(dp, name + ".als")
+                if os.path.getmtime(f) >= since - 2:
+                    hits.append(f)
+    if len(hits) != 1:
+        raise ToolError("No encuentro un unico '%s.als' recien guardado (%d candidatos)" % (name, len(hits)))
+    return hits[0]
+
+
+async def _wait_live() -> None:
+    for _ in range(90):  # Live tarda en cargar el set y el Remote Script
+        await asyncio.sleep(2)
+        try:
+            await call_live("ping")
+            return
+        except ToolError:
+            pass
+    raise ToolError("Live se reabrio pero AbletonClaude no responde despues de 3 minutos")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
+                                      openWorldHint=False))
+async def ableton_write_automation(items: list[dict], confirm: bool = False) -> dict:
+    """Escribe automatizacion del Arrangement directo en la envolvente, sin reproducir la cancion.
+    items: [{"track", "device", "param", "points": [{"bar", "display" o "value"}]}] como en
+    ableton_arrange_automation (device "mixer" con param "volume"/"pan"/"send 0"). El tramo entre el primer y el
+    ultimo punto se reemplaza (rampa lineal); fuera de el queda lo que habia.
+    Como la API de Live no deja escribirla, guarda el set (una vez por item), lo cierra, edita el .als y lo reabre:
+    tarda 30-120 s y Live desaparece un momento; avisa al usuario. Antes copia el .als a la carpeta Backup del
+    proyecto. Solo Windows por ahora. Sin confirm=True no hace nada y devuelve lo que haria."""
+    if MAC:  # shortcut: falta probar guardar/cerrar/reabrir en Mac con este flujo; usar arrange_automation alli
+        raise ToolError("ableton_write_automation solo esta probado en Windows: usa ableton_arrange_automation")
+    name = await asyncio.to_thread(_set_name)
+    if not name:
+        raise ToolError("El set no tiene nombre: pide al usuario que lo guarde con Ctrl+S")
+    if not items:
+        raise ToolError("items vacio")
+    if not confirm:
+        return _sin_confirmar("guardar el set encima, cerrarlo, escribir la automatizacion en el .als y reabrirlo",
+                              set=name, items=[{k: x.get(k) for k in ("track", "device", "param")} for x in items])
+    t0 = time.time()
+    await _save_live()
+    als = await asyncio.to_thread(_find_als, name, t0)
+    tmp = os.path.join(os.path.dirname(als), "Backup")
+    os.makedirs(tmp, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = os.path.join(tmp, "%s antes de automatizar %s.als" % (name, stamp))
+    shutil.copy2(als, backup)
+    probes = []
+    for n, it in enumerate(items):
+        pts = [{**{k: v for k, v in x.items() if k != "bar"}, "beat": (x["bar"] - 1) * 4} for x in it["points"]]
+        if len(pts) < 2:
+            raise ToolError("item %d: hacen falta al menos dos puntos" % n)
+        info = await call_live("param_probe", track=it["track"], device=it["device"], param=it["param"], points=pts)
+        try:
+            await _save_live()
+            probe_file = os.path.join(tmp, "%s testigo %d %s.als" % (name, n, stamp))
+            shutil.copy2(als, probe_file)
+        finally:
+            await call_live("param_probe", track=it["track"], device=it["device"], param=it["param"], points=pts,
+                            restore=info["orig"])
+        probes.append((info, probe_file))
+    await _save_live(close=True)
+    done = []
+    try:
+        tree = await asyncio.to_thread(alsauto.load, als)
+        for info, probe_file in probes:
+            tid, sx, ox = alsauto.find_target(await asyncio.to_thread(alsauto.load, probe_file), tree)
+            pts = alsauto.xml_values(info, sx, ox)
+            alsauto.write_envelope(tree, tid, pts)
+            done.append({"track": info["track"], "param": info["param"],
+                         "desde": info["points"][0]["display"], "hasta": info["points"][-1]["display"],
+                         "compases": [pts[0][0] / 4 + 1, pts[-1][0] / 4 + 1]})
+        await asyncio.to_thread(alsauto.save, tree, als)
+    except Exception as e:
+        os.startfile(als)  # reabre el set sin tocar
+        await _wait_live()
+        raise ToolError("No escribi nada (el set se reabrio como estaba): %s" % e)
+    finally:
+        for _, f in probes:
+            os.remove(f)  # copias temporales que creo esta herramienta
+    os.startfile(als)
+    await _wait_live()
+    return {"set": als, "respaldo": backup, "escrito": done}
+
+
+@mcp.tool(annotations=READ)
+async def ableton_plugin_presets(track: Track, device: int | str, select: int | str | None = None) -> dict:
+    """Presets (programas) que expone un plugin VST/AU y el elegido; select = indice o nombre para cambiarlo.
+    Muchos plugins (Serum) guardan sus presets en archivos propios y aqui solo exponen 1 programa: para esos
+    usa ableton_load_preset."""
+    return await call_live("plugin_presets", track=track, device=device, select=select)
+
+
+@mcp.tool(annotations=WRITE)
+async def ableton_load_preset(track: Track, device: int | str, name: str | None = None,
+                              ruta: str | None = None) -> dict:
+    """Carga un preset sobre un plugin o dispositivo que ya esta en la pista (como arrastrarlo encima).
+    name: busca en el Browser de Live (presets .vstpreset/.adv/.fxp que Live lista). ruta: ruta completa de un archivo
+    de preset (.fxp, .vstpreset, .adv) dentro de una carpeta de Places, como en ableton_load_sample."""
+    if ruta:
+        ruta = os.path.normpath(ruta)
+        for root, folder in _user_folders().items():
+            if ruta.lower().startswith(root.lower() + os.sep):
+                return await call_live("load_preset", track=track, device=device, name=os.path.basename(ruta),
+                                       root=folder, parts=os.path.relpath(ruta, root).split(os.sep))
+        raise ToolError("El preset tiene que estar en una carpeta de Places de Live: %s" % list(_user_folders()))
+    if not name:
+        raise ToolError("Pasa name o ruta")
+    return await call_live("load_preset", track=track, device=device, name=name)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True,
@@ -682,7 +845,7 @@ async def ableton_find_samples(query: str = "", tipo: str | None = None, loops: 
 
 
 @mcp.tool(annotations=ADD)
-async def ableton_load_sample(track: int, ruta: str, pad: int | None = None) -> dict:
+async def ableton_load_sample(track: Track, ruta: str, pad: int | None = None) -> dict:
     """Carga un sample en una pista MIDI. Sin pad (lo normal: un sonido por pista): crea un Simpler (toca la
     nota 60). Con pad (36 kick, 39 clap, 42 hat cerrado, 46 hat abierto): lo pone en ese pad de un Drum Rack,
     creandolo si falta; solo si el usuario pide un Drum Rack."""

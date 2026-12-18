@@ -8,6 +8,8 @@ import re
 import xml.etree.ElementTree as ET
 
 RACK_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "audio_rack.xml")
+# Instrument Rack con Serum 2 guardado por Live 12.1, sin su estado ni otros dispositivos
+INSTRUMENT_TEMPLATE = os.path.join(os.path.dirname(RACK_TEMPLATE), "instrument_rack.xml")
 # shortcut: tope de 128 = los huecos que vimos guardados en un .als; si Live acepta mas, subirlo.
 MAX_PARAMS = 128
 CAN_AUTOMATE, READ_ONLY, HIDDEN = 1, 2, 16
@@ -53,10 +55,11 @@ def pick_params(params, limit=MAX_PARAMS):
 
 
 def build_rack(entry, limit=MAX_PARAMS):
-    root = ET.parse(RACK_TEMPLATE).getroot()
+    kind = "Instrument" if "Instrument" in entry.get("sub", "") else "AudioEffect"
+    root = ET.parse(INSTRUMENT_TEMPLATE if kind == "Instrument" else RACK_TEMPLATE).getroot()
     g = root.find("GroupDevicePreset")
-    g.find("Device/AudioEffectGroupDevice/UserName").set("Value", entry["name"])
-    branch = g.find("BranchPresets/AudioEffectBranchPreset")
+    g.find("Device/%sGroupDevice/UserName" % kind).set("Value", entry["name"])
+    branch = g.find("BranchPresets/%sBranchPreset" % kind)
     branch.find("Name").set("Value", entry["name"])
     v = branch.find("DevicePresets/Vst3Preset")
     for i, val in enumerate(uid_fields(entry["cid_hex"])):
